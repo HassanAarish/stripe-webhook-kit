@@ -1,0 +1,165 @@
+import { describe, expect, test } from "vitest";
+import {
+  MemoryStore,
+  MongoStore,
+  RedisStore,
+  fromIoredis,
+  type IdempotencyStore,
+  type MongoCollectionLike,
+  type RedisClientLike,
+  type StripeEventRecord,
+} from "../src/index.js";
+
+/** An in-memory stand-in for a MongoDB collection with a unique _id. */
+function fakeCollection(): MongoCollectionLike & { docs: Map<string, StripeEventRecord> } {
+  const docs = new Map<string, StripeEventRecord>();
+  const matches = (doc: StripeEventRecord, filter: Record<string, unknown>) =>
+    Object.entries(filter).every(([key, value]) => {
+      const actual = (doc as unknown as Record<string, unknown>)[key];
+      if (value && typeof value === "object" && "$lt" in value) return (actual as Date) < (value as { $lt: Date }).$lt;
+      return actual === value;
+    });
+  return {
+    docs,
+    async insertOne(doc) {
+      if (docs.has(doc._id)) throw Object.assign(new Error("E11000 duplicate key"), { code: 11000 });
+      docs.set(doc._id, { ...doc });
+    },
+    async findOneAndUpdate(filter, update) {
+      const doc = docs.get((filter as { _id: string })._id);
+      if (!doc || !matches(doc, filter as Record<string, unknown>)) return null;
+      Object.assign(doc, (update as { $set: object }).$set);
+      return doc;
+    },
+    async findOne(filter) {
+      return docs.get((filter as { _id: string })._id) ?? null;
+    },
+    async updateOne(filter, update) {
+      const doc = docs.get((filter as { _id: string })._id);
+      if (doc) Object.assign(doc, (update as { $set: object }).$set);
+    },
+    async deleteOne(filter) {
+      const doc = docs.get((filter as { _id: string })._id);
+      if (doc && matches(doc, filter as Record<string, unknown>)) docs.delete(doc._id);
+    },
+  };
+}
+
+/** An in-memory stand-in for a node-redis client (SET NX PX, GET, DEL with expiry). */
+function fakeRedis(clock: () => number): RedisClientLike {
+  const data = new Map<string, { value: string; expires: number }>();
+  const live = (key: string) => {
+    const entry = data.get(key);
+    if (entry && entry.expires <= clock()) data.delete(key);
+    return data.get(key);
+  };
+  return {
+    async set(key, value, options = {}) {
+      if (options.NX && live(key)) return null;
+      data.set(key, { value, expires: options.PX ? clock() + options.PX : Infinity });
+      return "OK";
+    },
+    async get(key) {
+      return live(key)?.value ?? null;
+    },
+    async del(key) {
+      return data.delete(key) ? 1 : 0;
+    },
+  };
+}
+
+/** The same contract every store must follow. */
+function contract(name: string, create: (clock: { now: number }) => IdempotencyStore) {
+  describe(`${name} contract`, () => {
+    test("claim → processing → done", async () => {
+      const store = create({ now: 1_000_000 });
+      expect(await store.claim("evt_1", 60_000)).toBe("claimed");
+      expect(await store.claim("evt_1", 60_000)).toBe("processing");
+      await store.complete("evt_1");
+      expect(await store.claim("evt_1", 60_000)).toBe("done");
+    });
+
+    test("release lets the event be claimed again", async () => {
+      const store = create({ now: 1_000_000 });
+      await store.claim("evt_2", 60_000);
+      await store.release("evt_2");
+      expect(await store.claim("evt_2", 60_000)).toBe("claimed");
+    });
+
+    test("release never removes a completed event", async () => {
+      const store = create({ now: 1_000_000 });
+      await store.claim("evt_3", 60_000);
+      await store.complete("evt_3");
+      await store.release("evt_3");
+      expect(await store.claim("evt_3", 60_000)).toBe("done");
+    });
+
+    test("an expired claim can be taken over", async () => {
+      const clock = { now: 1_000_000 };
+      const store = create(clock);
+      await store.claim("evt_4", 1000);
+      clock.now += 1001;
+      expect(await store.claim("evt_4", 1000)).toBe("claimed");
+    });
+  });
+}
+
+contract("MemoryStore", (clock) => new MemoryStore({ now: () => clock.now }));
+contract("MongoStore", (clock) => new MongoStore(fakeCollection(), { now: () => new Date(clock.now) }));
+contract("RedisStore", (clock) => new RedisStore(fakeRedis(() => clock.now)));
+
+describe("store details", () => {
+  test("MongoStore rethrows errors other than duplicate key", async () => {
+    const collection = fakeCollection();
+    collection.insertOne = async () => {
+      throw new Error("connection lost");
+    };
+    await expect(new MongoStore(collection).claim("evt", 1000)).rejects.toThrow("connection lost");
+  });
+
+  test("MongoStore records when an event was processed", async () => {
+    const collection = fakeCollection();
+    const store = new MongoStore(collection, { now: () => new Date("2026-12-02T10:00:00Z") });
+    await store.claim("evt", 1000);
+    await store.complete("evt");
+    expect(collection.docs.get("evt")).toMatchObject({ status: "done", processedAt: new Date("2026-12-02T10:00:00Z") });
+  });
+
+  test("MongoStore understands older drivers' { value } results", async () => {
+    const collection = fakeCollection();
+    const original = collection.findOneAndUpdate.bind(collection);
+    collection.findOneAndUpdate = async (...args) => ({ value: await original(...args) });
+    let now = 1_000_000;
+    const store = new MongoStore(collection, { now: () => new Date(now) });
+    await store.claim("evt", 1000);
+    expect(await store.claim("evt", 1000)).toBe("processing");
+    now += 1001;
+    expect(await store.claim("evt", 1000)).toBe("claimed");
+  });
+
+  test("RedisStore uses a key prefix and expires processed events", async () => {
+    let now = 0;
+    const redis = fakeRedis(() => now);
+    const store = new RedisStore(redis, { prefix: "app:", doneTtlMs: 5000 });
+    await store.claim("evt", 1000);
+    await store.complete("evt");
+    expect(await redis.get("app:evt")).toBe("done");
+    now += 5001;
+    expect(await store.claim("evt", 1000)).toBe("claimed");
+  });
+
+  test("fromIoredis translates options into ioredis arguments", async () => {
+    const calls: unknown[][] = [];
+    const client = fromIoredis({
+      set: async (...args) => (calls.push(args), "OK"),
+      get: async () => null,
+      del: async () => 1,
+    });
+    await client.set("k", "v", { NX: true, PX: 500 });
+    await client.set("k", "done", { PX: 9 });
+    expect(calls).toEqual([
+      ["k", "v", "PX", 500, "NX"],
+      ["k", "done", "PX", 9],
+    ]);
+  });
+});

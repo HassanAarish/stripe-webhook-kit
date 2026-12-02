@@ -1,0 +1,58 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search [existing issues](https://github.com/HassanAarish/stripe-webhook-kit/issues) first.
+        **Never paste real Stripe keys, webhook signing secrets (`whsec_…`) or customer data.**
+        Security problems (e.g. getting an unsigned or replayed event processed) go through [SECURITY.md](https://github.com/HassanAarish/stripe-webhook-kit/blob/main/SECURITY.md), not here.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code to reproduce
+      description: The smallest setup that shows the problem (how you create StripeWebhooks, the store, the route).
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: response
+    attributes:
+      label: Response sent to Stripe / error output
+      description: The status and body from the Stripe Dashboard's webhook log, or the error from your server.
+      render: text
+  - type: dropdown
+    id: framework
+    attributes:
+      label: Framework / adapter
+      options: [Express (expressHandler), Next.js (fetchHandler), "Hono, Bun or other (fetchHandler)", "handle() directly", Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: store
+    attributes:
+      label: Store
+      options: [MemoryStore, MongoStore (mongodb driver), MongoStore (Mongoose), RedisStore (redis), RedisStore (ioredis), Custom store]
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: stripe-webhook-kit, stripe, Node.js, and TypeScript if relevant
+      placeholder: "stripe-webhook-kit 0.1.0, stripe 23.2.0, Node 22.12, TypeScript 7.0"
+    validations:
+      required: true

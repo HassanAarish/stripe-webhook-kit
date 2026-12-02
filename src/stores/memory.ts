@@ -1,0 +1,56 @@
+import type { ClaimResult, IdempotencyStore } from "../types.js";
+
+interface Entry {
+  status: "processing" | "done";
+  /** Lease end for "processing", expiry for "done". */
+  until: number;
+}
+
+export interface MemoryStoreOptions {
+  /** How long processed event IDs are remembered. Default: 3 days (Stripe retries for up to 3 days). */
+  doneTtlMs?: number;
+  /** Clock, for tests. */
+  now?: () => number;
+}
+
+/**
+ * Keeps processed event IDs in memory. Fine for development and tests, but it is per-process
+ * and forgets everything on restart: use MongoStore or RedisStore in production.
+ */
+export class MemoryStore implements IdempotencyStore {
+  readonly #entries = new Map<string, Entry>();
+  readonly #doneTtlMs: number;
+  readonly #now: () => number;
+
+  constructor(options: MemoryStoreOptions = {}) {
+    this.#doneTtlMs = options.doneTtlMs ?? 3 * 24 * 60 * 60 * 1000;
+    this.#now = options.now ?? Date.now;
+  }
+
+  async claim(eventId: string, leaseMs: number): Promise<ClaimResult> {
+    const now = this.#now();
+    const entry = this.#entries.get(eventId);
+    if (entry && entry.until > now) return entry.status;
+    this.#entries.set(eventId, { status: "processing", until: now + leaseMs });
+    return "claimed";
+  }
+
+  async complete(eventId: string): Promise<void> {
+    this.#entries.set(eventId, { status: "done", until: this.#now() + this.#doneTtlMs });
+    this.#sweep();
+  }
+
+  async release(eventId: string): Promise<void> {
+    if (this.#entries.get(eventId)?.status === "processing") this.#entries.delete(eventId);
+  }
+
+  /** Number of remembered events (for tests and monitoring). */
+  get size(): number {
+    return this.#entries.size;
+  }
+
+  #sweep(): void {
+    const now = this.#now();
+    for (const [id, entry] of this.#entries) if (entry.until <= now) this.#entries.delete(id);
+  }
+}

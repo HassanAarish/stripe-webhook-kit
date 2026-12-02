@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck, unit tests & build (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm pack --dry-run
+
+  integration:
+    name: Integration tests (real MongoDB and Redis)
+    runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:8
+        ports: ["27017:27017"]
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+    env:
+      MONGO_URL: mongodb://127.0.0.1:27017
+      REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - run: npm run test:integration
+
+  consumer:
+    name: Works for users (types in CJS/ESM/bundler projects, Node 20 runtime)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: bash scripts/check-consumer-types.sh
+      # The oldest supported Node version: the built package must load with import and require().
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20.19"
+      - run: node --version
+      - run: node --input-type=module -e "const m = await import('./dist/index.js'); if (typeof m.StripeWebhooks !== 'function') process.exit(1)"
+      - run: node -e "const m = require('./dist/index.js'); if (typeof m.StripeWebhooks !== 'function') process.exit(1)"
