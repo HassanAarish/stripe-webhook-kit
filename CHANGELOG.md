@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-11
+
 ### Fixed
 
 - `package.json` now has `"main"`, so tools that don't read `"exports"` (older bundlers and test runners), and `require()` of the package's folder, can find the package. Normal `import` and `require()` already worked.
@@ -25,5 +27,6 @@ First release.
 - `onError`, `onUnhandled` and `logger` options.
 - ES module build with type definitions for ES module and CommonJS projects. It can also be loaded with `require()` on Node.js 20.19+.
 
-[Unreleased]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/HassanAarish/stripe-webhook-kit/releases/tag/v0.1.0
