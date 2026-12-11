@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Stripe webhooks done right: signature verification, exactly-once processing with MongoDB, Redis or in-memory stores, and fully typed event handlers. Works with Express, Next.js, Hono, Bun and any Request/Response framework.",
   "type": "module",
+  "main": "./dist/index.js",
   "types": "./dist/index.d.cts",
   "exports": {
     ".": {
