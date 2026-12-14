@@ -11,8 +11,10 @@
  */
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const DIST = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..", "dist");
+// fileURLToPath, not URL.pathname: on Windows the pathname is "/E:/..." and breaks paths.
+const DIST = fileURLToPath(new URL("../dist", import.meta.url));
 
 async function* declarationFiles(dir) {
   for (const entry of await readdir(dir, { withFileTypes: true })) {
