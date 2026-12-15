@@ -13,6 +13,8 @@ import type {
 const DEFAULT_LEASE_MS = 5 * 60 * 1000;
 const DEFAULT_TOLERANCE_SECONDS = 300;
 
+const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
 /**
  * Verifies, de-duplicates and dispatches Stripe webhook events.
  *
@@ -75,7 +77,9 @@ export class StripeWebhooks {
     }
     const meta = { eventId: event.id, type: event.type };
 
-    const claim = await this.#store.claim(event.id, this.#options.leaseMs ?? DEFAULT_LEASE_MS);
+    const leaseMs = this.#options.leaseMs ?? DEFAULT_LEASE_MS;
+    const token = globalThis.crypto.randomUUID(); // this attempt's claim, see IdempotencyStore
+    const claim = await this.#store.claim(event.id, leaseMs, token);
     if (claim === "done") {
       log?.info?.("stripe-webhook-kit: duplicate event skipped", meta);
       return { status: 200, body: { received: true, duplicate: true, ...meta } };
@@ -89,6 +93,7 @@ export class StripeWebhooks {
     const handlers = [...(this.#handlers.get(event.type) ?? []), ...(this.#handlers.get("*") ?? [])];
     const context = { isRetry: this.#retried.has(event.id) };
 
+    const stopRenewing = this.#keepClaim(event.id, leaseMs, token, meta);
     try {
       if (handlers.length === 0) {
         await this.#options.onUnhandled?.(event);
@@ -96,24 +101,62 @@ export class StripeWebhooks {
         for (const handler of handlers) await handler(event, context);
       }
     } catch (error) {
+      stopRenewing();
       if (this.#retried.size >= 10_000) this.#retried.clear(); // only a hint for `isRetry`; never grow without limit
       this.#retried.add(event.id);
-      await this.#store.release(event.id).catch(() => {});
+      await this.#store.release(event.id, token).catch(() => {});
       log?.error?.("stripe-webhook-kit: handler failed; Stripe will retry", {
         ...meta,
-        error: error instanceof Error ? error.message : String(error),
+        error: errorMessage(error),
       });
       await Promise.resolve(this.#options.onError?.(error, event)).catch(() => {});
       return { status: 500, body: { received: false, error: "Handler failed", ...meta } };
     }
+    stopRenewing();
 
-    await this.#store.complete(event.id);
+    try {
+      await this.#store.complete(event.id, token);
+    } catch (error) {
+      // The handlers already ran. Answering 500 would make Stripe deliver the event again and
+      // run them twice, so acknowledge it. The claim expires after the lease.
+      log?.error?.("stripe-webhook-kit: event processed, but recording it in the store failed", {
+        ...meta,
+        error: errorMessage(error),
+      });
+    }
     this.#retried.delete(event.id);
     log?.info?.("stripe-webhook-kit: event processed", meta);
     return {
       status: 200,
       body: { received: true, ...(handlers.length === 0 ? { unhandled: true } : {}), ...meta },
     };
+  }
+
+  /**
+   * Renews the claim every third of the lease while handlers run, so a handler slower than
+   * `leaseMs` doesn't let a retry start the same event in parallel. Returns a stop function.
+   */
+  #keepClaim(eventId: string, leaseMs: number, token: string, meta: Record<string, unknown>): () => void {
+    const store = this.#store;
+    if (typeof store.renew !== "function") return () => {};
+    const timer = setInterval(() => {
+      store.renew!(eventId, leaseMs, token).then(
+        (renewed) => {
+          if (!renewed) {
+            clearInterval(timer);
+            this.#options.logger?.warn?.("stripe-webhook-kit: lost the claim on an event while its handlers ran", meta);
+          }
+        },
+        (error) =>
+          this.#options.logger?.warn?.("stripe-webhook-kit: could not renew the claim; will try again", {
+            ...meta,
+            error: errorMessage(error),
+          }),
+      );
+    }, Math.max(1, Math.floor(leaseMs / 3)));
+    // Don't keep a Node process alive just for this timer.
+    (timer as { unref?: () => void }).unref?.();
+    return () => clearInterval(timer);
   }
 
   async #verify(rawBody: string | Uint8Array, signature: string): Promise<Stripe.Event | null> {

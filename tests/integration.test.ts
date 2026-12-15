@@ -47,6 +47,28 @@ function realStoreSuite(name: string, getStore: () => IdempotencyStore) {
       expect(await store.claim("evt_b", 150)).toBe("claimed");
     });
 
+    test("release and renew only act on the owner's claim", async () => {
+      const store = getStore();
+      expect(await store.claim("evt_owner", 200, "slow")).toBe("claimed");
+      await sleep(350);
+      expect(await store.claim("evt_owner", 60_000, "retry")).toBe("claimed"); // took over the expired claim
+      expect(await store.renew!("evt_owner", 60_000, "slow")).toBe(false);
+      await store.release("evt_owner", "slow"); // the slow attempt fails afterwards
+      expect(await store.claim("evt_owner", 60_000, "third")).toBe("processing");
+      expect(await store.renew!("evt_owner", 60_000, "retry")).toBe(true);
+      await store.release("evt_owner", "retry");
+      expect(await store.claim("evt_owner", 60_000, "third")).toBe("claimed");
+    });
+
+    test("renew keeps a claim past its first lease", async () => {
+      const store = getStore();
+      expect(await store.claim("evt_renew", 300, "owner")).toBe("claimed");
+      await sleep(150);
+      expect(await store.renew!("evt_renew", 300, "owner")).toBe(true);
+      await sleep(250); // past the first lease, inside the renewed one
+      expect(await store.claim("evt_renew", 300, "other")).toBe("processing");
+    });
+
     test("20 simultaneous claims of one event: exactly one wins", async () => {
       const store = getStore();
       const results = await Promise.all(Array.from({ length: 20 }, () => store.claim("evt_c", 60_000)));

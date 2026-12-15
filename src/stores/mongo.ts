@@ -5,6 +5,8 @@ export interface StripeEventRecord {
   _id: string;
   status: "processing" | "done";
   leaseUntil: Date;
+  /** Token of the delivery attempt that holds a "processing" claim. */
+  owner?: string;
   processedAt?: Date;
 }
 
@@ -61,11 +63,12 @@ export class MongoStore implements IdempotencyStore {
     this.#now = options.now ?? (() => new Date());
   }
 
-  async claim(eventId: string, leaseMs: number): Promise<ClaimResult> {
+  async claim(eventId: string, leaseMs: number, token?: string): Promise<ClaimResult> {
     const now = this.#now();
     const leaseUntil = new Date(now.getTime() + leaseMs);
+    const owner = token === undefined ? {} : { owner: token };
     try {
-      await this.#collection.insertOne({ _id: eventId, status: "processing", leaseUntil });
+      await this.#collection.insertOne({ _id: eventId, status: "processing", leaseUntil, ...owner });
       return "claimed";
     } catch (error) {
       if (!isDuplicateKeyError(error)) throw error;
@@ -74,12 +77,12 @@ export class MongoStore implements IdempotencyStore {
     const takenOver = unwrap(
       await this.#collection.findOneAndUpdate(
         { _id: eventId, status: "processing", leaseUntil: { $lt: now } },
-        { $set: { leaseUntil } },
+        { $set: { leaseUntil, ...owner } },
       ),
     );
     if (takenOver) return "claimed";
     const existing = (await this.#collection.findOne({ _id: eventId })) as StripeEventRecord | null;
-    if (!existing) return this.claim(eventId, leaseMs); // released in between: try again
+    if (!existing) return this.claim(eventId, leaseMs, token); // released in between: try again
     return existing.status === "done" ? "done" : "processing";
   }
 
@@ -87,7 +90,16 @@ export class MongoStore implements IdempotencyStore {
     await this.#collection.updateOne({ _id: eventId }, { $set: { status: "done", processedAt: this.#now() } });
   }
 
-  async release(eventId: string): Promise<void> {
-    await this.#collection.deleteOne({ _id: eventId, status: "processing" });
+  async release(eventId: string, token?: string): Promise<void> {
+    // The owner filter makes this atomic: a claim another attempt has taken over stays.
+    await this.#collection.deleteOne({ _id: eventId, status: "processing", ...(token === undefined ? {} : { owner: token }) });
+  }
+
+  async renew(eventId: string, leaseMs: number, token: string): Promise<boolean> {
+    const leaseUntil = new Date(this.#now().getTime() + leaseMs);
+    const renewed = unwrap(
+      await this.#collection.findOneAndUpdate({ _id: eventId, status: "processing", owner: token }, { $set: { leaseUntil } }),
+    );
+    return Boolean(renewed);
   }
 }
