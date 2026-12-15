@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Fixed
 
 - A handler slower than `leaseMs` could run twice: Stripe's retry took over the expired claim while the first attempt was still running. Claims are now renewed every `leaseMs / 3` while handlers run.
@@ -40,6 +42,7 @@ First release.
 - `onError`, `onUnhandled` and `logger` options.
 - ES module build with type definitions for ES module and CommonJS projects. It can also be loaded with `require()` on Node.js 20.19+.
 
-[Unreleased]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/HassanAarish/stripe-webhook-kit/releases/tag/v0.1.0
