@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
 ### Fixed
 
 - Every error while checking the signature was answered as "Invalid signature" (400). Only a signature mismatch is now; other errors, such as Web Crypto missing on an edge runtime, are thrown, so `expressHandler` passes them to `next(error)` and `fetchHandler` answers 500.
@@ -54,7 +56,8 @@ First release.
 - `onError`, `onUnhandled` and `logger` options.
 - ES module build with type definitions for ES module and CommonJS projects. It can also be loaded with `require()` on Node.js 20.19+.
 
-[Unreleased]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/HassanAarish/stripe-webhook-kit/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/HassanAarish/stripe-webhook-kit/releases/tag/v0.1.0
