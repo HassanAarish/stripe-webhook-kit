@@ -16,6 +16,16 @@ const DEFAULT_TOLERANCE_SECONDS = 300;
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 /**
+ * True for Stripe's "signature doesn't match" error. Checked by `type` (and name) rather than
+ * `instanceof`, so it works with any stripe version and when several copies are installed.
+ */
+const isSignatureError = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  ((error as { type?: unknown }).type === "StripeSignatureVerificationError" ||
+    (error as { name?: unknown }).name === "StripeSignatureVerificationError");
+
+/**
  * Verifies, de-duplicates and dispatches Stripe webhook events.
  *
  * ```ts
@@ -37,6 +47,14 @@ export class StripeWebhooks {
     const secrets = (Array.isArray(options.secret) ? options.secret : [options.secret]).filter(Boolean) as string[];
     if (secrets.length === 0) {
       throw new TypeError("stripe-webhook-kit: `secret` (the endpoint's whsec_… signing secret) is required.");
+    }
+    const { toleranceSeconds, leaseMs } = options;
+    if (toleranceSeconds !== undefined && !(Number.isFinite(toleranceSeconds) && toleranceSeconds > 0)) {
+      // Stripe treats 0 (or less) as "any age", which would turn off replay protection.
+      throw new TypeError("stripe-webhook-kit: `toleranceSeconds` must be a number greater than 0.");
+    }
+    if (leaseMs !== undefined && !(Number.isInteger(leaseMs) && leaseMs > 0)) {
+      throw new TypeError("stripe-webhook-kit: `leaseMs` must be a positive whole number.");
     }
     this.#options = options;
     this.#secrets = secrets;
@@ -159,6 +177,11 @@ export class StripeWebhooks {
     return () => clearInterval(timer);
   }
 
+  /**
+   * Returns the verified event, or null when the signature doesn't match any secret. Other
+   * errors (for example, no Web Crypto on an edge runtime) are thrown: they are not the
+   * sender's fault, and reporting them as "Invalid signature" would hide them.
+   */
   async #verify(rawBody: string | Uint8Array, signature: string): Promise<Stripe.Event | null> {
     // Buffer exists in Node; edge runtimes (Workers, Vercel Edge) get the decoded string instead.
     const payload =
@@ -175,7 +198,8 @@ export class StripeWebhooks {
           secret,
           this.#options.toleranceSeconds ?? DEFAULT_TOLERANCE_SECONDS,
         );
-      } catch {
+      } catch (error) {
+        if (!isSignatureError(error)) throw error;
         // Try the next secret (secret rotation); invalid for all → null.
       }
     }

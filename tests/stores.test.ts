@@ -179,6 +179,46 @@ describe("store details", () => {
     expect(collection.docs.get("evt")).toMatchObject({ status: "done", processedAt: new Date("2026-12-02T10:00:00Z") });
   });
 
+  test("MongoStore documents fit the two TTL indexes from the README", async () => {
+    // What MongoDB's TTL monitor would delete with the documented indexes:
+    // { processedAt: 1 } after 30 days, and { leaseUntil: 1 } after 1 day for "processing" documents.
+    const DAY = 24 * 60 * 60 * 1000;
+    const expired = (doc: StripeEventRecord, now: number) =>
+      (doc.processedAt !== undefined && doc.processedAt.getTime() + 30 * DAY <= now) ||
+      (doc.status === "processing" && doc.leaseUntil.getTime() + DAY <= now);
+
+    const collection = fakeCollection();
+    let now = Date.parse("2026-12-02T10:00:00Z");
+    const store = new MongoStore(collection, { now: () => new Date(now) });
+    await store.claim("evt_abandoned", 60_000, "crashed"); // never completed nor released
+    await store.claim("evt_running", 60_000, "slow");
+    await store.claim("evt_done", 60_000, "ok");
+    await store.complete("evt_done");
+
+    const abandoned = collection.docs.get("evt_abandoned")!;
+    expect(abandoned.processedAt).toBeUndefined();
+    expect(abandoned.leaseUntil).toEqual(new Date(now + 60_000));
+    expect(collection.docs.get("evt_done")).toMatchObject({ status: "done", processedAt: new Date(now) });
+
+    now += 2 * DAY;
+    expect(await store.renew("evt_running", 60_000, "slow")).toBe(true); // a claim in use keeps moving its lease
+    expect(expired(abandoned, now)).toBe(true);
+    expect(expired(collection.docs.get("evt_running")!, now)).toBe(false);
+    expect(expired(collection.docs.get("evt_done")!, now)).toBe(false);
+    now += 30 * DAY;
+    expect(expired(collection.docs.get("evt_done")!, now)).toBe(true);
+  });
+
+  test("MemoryStore and RedisStore refuse a doneTtlMs that isn't a positive whole number", () => {
+    const redis = fakeRedis(() => 0);
+    for (const doneTtlMs of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new MemoryStore({ doneTtlMs })).toThrow(/doneTtlMs/);
+      expect(() => new RedisStore(redis, { doneTtlMs })).toThrow(/doneTtlMs/);
+    }
+    expect(() => new RedisStore(redis, { prefix: 42 as unknown as string })).toThrow(/prefix/);
+    expect(() => new RedisStore(redis, { prefix: "", doneTtlMs: 1 })).not.toThrow();
+  });
+
   test("MongoStore understands older drivers' { value } results", async () => {
     const collection = fakeCollection();
     const original = collection.findOneAndUpdate.bind(collection);

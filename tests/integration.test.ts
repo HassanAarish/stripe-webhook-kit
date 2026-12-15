@@ -114,6 +114,19 @@ describe.skipIf(!MONGO_URL)("MongoDB", () => {
     expect(doc?.status).toBe("done");
     expect(doc?.processedAt).toBeInstanceOf(Date);
   });
+
+  test("the two TTL indexes from the README can be created", async () => {
+    await collection.createIndex({ processedAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
+    await collection.createIndex(
+      { leaseUntil: 1 },
+      { expireAfterSeconds: 60 * 60 * 24, partialFilterExpression: { status: "processing" } },
+    );
+    const indexes = await collection.indexes();
+    expect(indexes.find((index) => index.key.leaseUntil === 1)).toMatchObject({
+      expireAfterSeconds: 60 * 60 * 24,
+      partialFilterExpression: { status: "processing" },
+    });
+  });
 });
 
 describe.skipIf(!REDIS_URL)("Redis (node-redis)", () => {

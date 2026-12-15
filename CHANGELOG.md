@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Every error while checking the signature was answered as "Invalid signature" (400). Only a signature mismatch is now; other errors, such as Web Crypto missing on an edge runtime, are thrown, so `expressHandler` passes them to `next(error)` and `fetchHandler` answers 500.
+- `toleranceSeconds: 0` (or less) silently turned off Stripe's replay protection. `toleranceSeconds` must now be greater than 0, and `leaseMs` a positive whole number; other values throw a `TypeError` in the `StripeWebhooks` constructor.
+- A `doneTtlMs` of 0, a negative or a fractional number made every `RedisStore.complete()` fail, because Redis refuses such an expiry. `MemoryStore` and `RedisStore` now refuse it when created, and `RedisStore` refuses a `prefix` that isn't a string.
+- `fetchHandler` let unexpected errors (for example, the store being down) escape as exceptions. It now answers 500 with `{ received: false, error: "Internal error" }`, without the error's message.
+- MongoDB: claims that were never completed or released have no `processedAt`, so the documented TTL index never removed them. The README and `MongoStore` docs now add a second, partial TTL index on `leaseUntil` for them.
+
+### Added
+
+- `onError` option for `fetchHandler(webhooks, { onError })`, called with unexpected errors before the 500 response.
+
 ## [0.2.0] - 2026-12-15
 
 ### Fixed

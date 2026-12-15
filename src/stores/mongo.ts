@@ -4,9 +4,11 @@ import type { ClaimResult, IdempotencyStore } from "../types.js";
 export interface StripeEventRecord {
   _id: string;
   status: "processing" | "done";
+  /** When a "processing" claim expires. Kept on "done" documents, but no longer used there. */
   leaseUntil: Date;
   /** Token of the delivery attempt that holds a "processing" claim. */
   owner?: string;
+  /** Set only when the event is processed ("done"). */
   processedAt?: Date;
 }
 
@@ -50,8 +52,13 @@ const unwrap = (result: unknown): unknown =>
  * ```
  *
  * Claims are atomic thanks to the unique `_id`, so it is safe with several servers.
- * Optionally add a TTL index to drop old records:
+ * Optionally add two TTL indexes to drop old records. Processed events have `processedAt`:
  * `db.collection("stripe_events").createIndex({ processedAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 })`
+ * Claims that were never completed or released (the process died, and no retry succeeded)
+ * have no `processedAt`, so they need a second, partial index on `leaseUntil`:
+ * `db.collection("stripe_events").createIndex({ leaseUntil: 1 }, { expireAfterSeconds: 60 * 60 * 24, partialFilterExpression: { status: "processing" } })`
+ * A claim in use is renewed while its handlers run, so its `leaseUntil` stays in the future
+ * and this index never removes it.
  */
 export class MongoStore implements IdempotencyStore {
   readonly #collection: MongoCollectionLike;

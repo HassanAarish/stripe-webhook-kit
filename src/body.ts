@@ -7,6 +7,12 @@ export interface HandlerOptions {
    * kept in memory or verified. Default: 1 MiB (Stripe events are far smaller).
    */
   maxBodyBytes?: number;
+  /**
+   * `fetchHandler` only. Called when processing a request fails unexpectedly (for example,
+   * the store is unreachable); the response is then a 500, which Stripe retries. Use it to
+   * log the error. `expressHandler` passes such errors to `next(error)` instead.
+   */
+  onError?: (error: unknown) => void | Promise<void>;
 }
 
 export const DEFAULT_MAX_BODY_BYTES: number = 1024 * 1024;

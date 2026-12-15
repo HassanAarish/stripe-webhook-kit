@@ -45,13 +45,19 @@ export async function readmeExamples(): Promise<void> {
   const nextWebhooks = new StripeWebhooks({ stripe, secret: "whsec_x", store: new RedisStore(redis) });
   const POST: (request: Request) => Promise<Response> = fetchHandler(nextWebhooks);
   void POST;
+  const POST_WITH_ON_ERROR = fetchHandler(nextWebhooks, { onError: (error) => console.error(error) });
+  void POST_WITH_ON_ERROR;
 
   // Redis variants
   new RedisStore(fromIoredis(new IORedis()));
   new RedisStore(redis, { prefix: "myapp:stripe:", doneTtlMs: 3 * 24 * 60 * 60 * 1000 });
 
-  // TTL index
+  // TTL indexes
   await db.collection("stripe_events").createIndex({ processedAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
+  await db.collection("stripe_events").createIndex(
+    { leaseUntil: 1 },
+    { expireAfterSeconds: 60 * 60 * 24, partialFilterExpression: { status: "processing" } },
+  );
 
   // handle() directly
   const { status, body } = await webhooks.handle({ rawBody: "{}", signature: "t=1" });
