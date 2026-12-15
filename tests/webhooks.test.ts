@@ -165,6 +165,82 @@ describe("exactly-once processing", () => {
   });
 });
 
+describe("claims held by slow handlers", () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  test("a handler slower than the lease keeps its claim, so a retry doesn't run it twice", async () => {
+    let calls = 0;
+    const webhooks = make({ leaseMs: 90 }).on("invoice.paid", async () => {
+      calls += 1;
+      await sleep(300);
+    });
+    const delivery = signedEvent();
+
+    const first = webhooks.handle(delivery);
+    await sleep(200); // well past the 90 ms lease: without renewal the retry would claim it
+    expect((await webhooks.handle(delivery)).status).toBe(409);
+    expect((await first).status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  test("a failed attempt releases only its own claim", async () => {
+    const store = new MemoryStore();
+    const release = vi.spyOn(store, "release");
+    const claim = vi.spyOn(store, "claim");
+    const webhooks = make({ store }).on("invoice.paid", () => {
+      throw new Error("boom");
+    });
+    await webhooks.handle(signedEvent());
+    const token = claim.mock.calls[0]?.[2];
+    expect(token).toEqual(expect.any(String));
+    expect(release).toHaveBeenCalledWith(expect.any(String), token);
+  });
+
+  test("stops renewing and warns when the claim was lost", async () => {
+    const logger = { warn: vi.fn() };
+    const store = new MemoryStore();
+    store.renew = async () => false;
+    const webhooks = make({ store, logger, leaseMs: 30 }).on("invoice.paid", () => sleep(120));
+    expect((await webhooks.handle(signedEvent())).status).toBe(200);
+    expect(logger.warn).toHaveBeenCalledOnce();
+    expect(logger.warn).toHaveBeenCalledWith("stripe-webhook-kit: lost the claim on an event while its handlers ran", expect.any(Object));
+  });
+
+  test("works with stores that have no renew method", async () => {
+    const memory = new MemoryStore();
+    const store = {
+      claim: (id: string, leaseMs: number) => memory.claim(id, leaseMs),
+      complete: (id: string) => memory.complete(id),
+      release: (id: string) => memory.release(id),
+    };
+    const webhooks = make({ store, leaseMs: 30 }).on("invoice.paid", () => sleep(60));
+    const delivery = signedEvent();
+    expect((await webhooks.handle(delivery)).status).toBe(200);
+    expect((await webhooks.handle(delivery)).body.duplicate).toBe(true);
+  });
+});
+
+describe("recording a processed event fails", () => {
+  test("still answers 200, so Stripe doesn't deliver it again and run the handlers twice", async () => {
+    const logger = { info: vi.fn(), error: vi.fn() };
+    const store = new MemoryStore();
+    store.complete = async () => {
+      throw new Error("redis connection lost");
+    };
+    const handler = vi.fn();
+    const webhooks = make({ store, logger }).on("invoice.paid", handler);
+    const delivery = signedEvent();
+
+    const result = await webhooks.handle(delivery);
+    expect(result).toEqual({ status: 200, body: { received: true, eventId: delivery.id, type: "invoice.paid" } });
+    expect(handler).toHaveBeenCalledOnce();
+    expect(logger.error).toHaveBeenCalledWith(
+      "stripe-webhook-kit: event processed, but recording it in the store failed",
+      expect.objectContaining({ eventId: delivery.id, error: "redis connection lost" }),
+    );
+  });
+});
+
 describe("types", () => {
   test("handlers receive the exact Stripe event type", () => {
     const webhooks = make();

@@ -30,17 +30,33 @@ export type ClaimResult = "claimed" | "processing" | "done";
 /**
  * Where processed event IDs are recorded, so each event is handled once even when Stripe
  * delivers it more than once. Implement this to use any database.
+ *
+ * Every delivery attempt has its own random `token`. Store it with the claim, so that one
+ * attempt can never release or renew a claim that another attempt has taken over.
+ * (Stores written before tokens existed still work: they just ignore the argument.)
  */
 export interface IdempotencyStore {
   /**
    * Atomically claim an event for processing. A claim older than `leaseMs` is treated as
    * abandoned (for example, the process crashed) and can be claimed again.
    */
-  claim(eventId: string, leaseMs: number): Promise<ClaimResult>;
-  /** Mark a claimed event as processed successfully. */
-  complete(eventId: string): Promise<void>;
-  /** Give up a claim after a failure, so Stripe's retry can process the event again. */
-  release(eventId: string): Promise<void>;
+  claim(eventId: string, leaseMs: number, token?: string): Promise<ClaimResult>;
+  /**
+   * Mark an event as processed successfully. Done even if another attempt holds the claim:
+   * the handlers have already run, so the event must not run again.
+   */
+  complete(eventId: string, token?: string): Promise<void>;
+  /**
+   * Give up a claim after a failure, so Stripe's retry can process the event again.
+   * Only remove the claim if it still belongs to `token`.
+   */
+  release(eventId: string, token?: string): Promise<void>;
+  /**
+   * Optional. Extend a claim that still belongs to `token` by `leaseMs` from now, and
+   * return whether it did. Called while handlers run, so a slow handler keeps its claim
+   * and a retry can't start the same event a second time.
+   */
+  renew?(eventId: string, leaseMs: number, token: string): Promise<boolean>;
 }
 
 export interface Logger {

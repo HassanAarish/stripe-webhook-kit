@@ -45,8 +45,11 @@ function fakeCollection(): MongoCollectionLike & { docs: Map<string, StripeEvent
   };
 }
 
-/** An in-memory stand-in for a node-redis client (SET NX PX, GET, DEL with expiry). */
-function fakeRedis(clock: () => number): RedisClientLike {
+/**
+ * An in-memory stand-in for a node-redis client (SET NX PX, GET, DEL with expiry). With
+ * `withEval`, it also runs the store's two Lua scripts (compare-and-delete, compare-and-expire).
+ */
+function fakeRedis(clock: () => number, withEval = false): RedisClientLike {
   const data = new Map<string, { value: string; expires: number }>();
   const live = (key: string) => {
     const entry = data.get(key);
@@ -65,6 +68,18 @@ function fakeRedis(clock: () => number): RedisClientLike {
     async del(key) {
       return data.delete(key) ? 1 : 0;
     },
+    ...(withEval
+      ? {
+          async eval(script: string, { keys, arguments: args }: { keys: string[]; arguments: string[] }) {
+            const [key] = keys as [string];
+            const entry = live(key);
+            if (!entry || entry.value !== args[0]) return 0;
+            if (script.includes("PEXPIRE")) entry.expires = clock() + Number(args[1]);
+            else data.delete(key);
+            return 1;
+          },
+        }
+      : {}),
   };
 }
 
@@ -101,12 +116,51 @@ function contract(name: string, create: (clock: { now: number }) => IdempotencyS
       clock.now += 1001;
       expect(await store.claim("evt_4", 1000)).toBe("claimed");
     });
+
+    test("release with another attempt's token keeps the claim", async () => {
+      const store = create({ now: 1_000_000 });
+      await store.claim("evt_5", 60_000, "attempt-a");
+      await store.release("evt_5", "attempt-b");
+      expect(await store.claim("evt_5", 60_000, "attempt-c")).toBe("processing");
+      await store.release("evt_5", "attempt-a");
+      expect(await store.claim("evt_5", 60_000, "attempt-c")).toBe("claimed");
+    });
+
+    test("a slow attempt can't remove the claim of the attempt that took over", async () => {
+      const clock = { now: 1_000_000 };
+      const store = create(clock);
+      await store.claim("evt_6", 1000, "slow");
+      clock.now += 1001;
+      expect(await store.claim("evt_6", 1000, "retry")).toBe("claimed");
+      await store.release("evt_6", "slow"); // the slow attempt fails afterwards
+      expect(await store.claim("evt_6", 1000, "third")).toBe("processing");
+    });
+
+    test("renew extends only the owner's claim", async () => {
+      const clock = { now: 1_000_000 };
+      const store = create(clock);
+      await store.claim("evt_7", 1000, "owner");
+      clock.now += 800;
+      expect(await store.renew!("evt_7", 1000, "owner")).toBe(true);
+      clock.now += 800; // past the first lease, inside the renewed one
+      expect(await store.claim("evt_7", 1000, "other")).toBe("processing");
+      expect(await store.renew!("evt_7", 1000, "other")).toBe(false);
+    });
+
+    test("renew fails once the claim is completed", async () => {
+      const store = create({ now: 1_000_000 });
+      await store.claim("evt_8", 1000, "owner");
+      await store.complete("evt_8", "owner");
+      expect(await store.renew!("evt_8", 1000, "owner")).toBe(false);
+      expect(await store.claim("evt_8", 1000, "other")).toBe("done");
+    });
   });
 }
 
 contract("MemoryStore", (clock) => new MemoryStore({ now: () => clock.now }));
 contract("MongoStore", (clock) => new MongoStore(fakeCollection(), { now: () => new Date(clock.now) }));
 contract("RedisStore", (clock) => new RedisStore(fakeRedis(() => clock.now)));
+contract("RedisStore with eval", (clock) => new RedisStore(fakeRedis(() => clock.now, true)));
 
 describe("store details", () => {
   test("MongoStore rethrows errors other than duplicate key", async () => {
@@ -161,5 +215,33 @@ describe("store details", () => {
       ["k", "v", "PX", 500, "NX"],
       ["k", "done", "PX", 9],
     ]);
+  });
+
+  test("fromIoredis adapts eval to ioredis arguments, and leaves it out when missing", async () => {
+    const calls: unknown[][] = [];
+    const client = fromIoredis({
+      set: async () => "OK",
+      get: async () => null,
+      del: async () => 1,
+      eval: async (...args) => (calls.push(args), 1),
+    });
+    await client.eval!("SCRIPT", { keys: ["k"], arguments: ["a", "b"] });
+    expect(calls).toEqual([["SCRIPT", 1, "k", "a", "b"]]);
+    expect(fromIoredis({ set: async () => "OK", get: async () => null, del: async () => 1 }).eval).toBeUndefined();
+  });
+
+  test("RedisStore releases atomically through eval when the client has it", async () => {
+    const redis = fakeRedis(() => 0, true);
+    const scripts: string[] = [];
+    const evalOriginal = redis.eval!.bind(redis);
+    redis.eval = async (script, options) => (scripts.push(script), evalOriginal(script, options));
+    redis.del = async () => {
+      throw new Error("del must not be used when eval exists");
+    };
+    const store = new RedisStore(redis);
+    await store.claim("evt", 1000, "owner");
+    await store.release("evt", "owner");
+    expect(scripts).toHaveLength(1);
+    expect(await store.claim("evt", 1000, "next")).toBe("claimed");
   });
 });

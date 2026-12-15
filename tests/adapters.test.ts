@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { describe, expect, test, vi } from "vitest";
 import express from "express";
 import request from "supertest";
@@ -80,5 +81,92 @@ describe("fetchHandler", () => {
     const { webhooks } = webhooksWith();
     const response = await fetchHandler(webhooks)(new Request("https://example.com/hook", { method: "POST", body: "{}" }));
     expect(response.status).toBe(400);
+  });
+
+  test("returns 413 for a body over maxBodyBytes, from its Content-Length", async () => {
+    const { webhooks, handler } = webhooksWith();
+    const { rawBody, signature } = signedEvent();
+    const response = await fetchHandler(webhooks, { maxBodyBytes: 100 })(
+      new Request("https://example.com/hook", { method: "POST", headers: { "stripe-signature": signature }, body: rawBody }),
+    );
+    expect(response.status).toBe(413);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  test("returns 413 for a streamed body that goes over maxBodyBytes", async () => {
+    const { webhooks, handler } = webhooksWith();
+    const { signature } = signedEvent();
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 1;
+        if (sent > 1000) controller.close(); // never reached: reading stops at the limit
+        else controller.enqueue(new Uint8Array(64));
+      },
+    });
+    const response = await fetchHandler(webhooks, { maxBodyBytes: 1000 })(
+      new Request("https://example.com/hook", {
+        method: "POST",
+        headers: { "stripe-signature": signature },
+        body,
+        duplex: "half",
+      } as RequestInit),
+    );
+    expect(response.status).toBe(413);
+    expect(sent).toBeLessThan(30);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  test("accepts a body exactly at the limit", async () => {
+    const { webhooks } = webhooksWith();
+    const { rawBody, signature } = signedEvent();
+    const size = new TextEncoder().encode(rawBody).byteLength;
+    const response = await fetchHandler(webhooks, { maxBodyBytes: size })(
+      new Request("https://example.com/hook", { method: "POST", headers: { "stripe-signature": signature }, body: rawBody }),
+    );
+    expect(response.status).toBe(200);
+  });
+});
+
+describe("body size limit", () => {
+  test("expressHandler returns 413 for a body over maxBodyBytes", async () => {
+    const { webhooks, handler } = webhooksWith();
+    const app = express();
+    app.post("/webhooks/stripe", expressHandler(webhooks, { maxBodyBytes: 100 }));
+    const { rawBody, signature } = signedEvent();
+    const res = await request(app).post("/webhooks/stripe").set("stripe-signature", signature).send(rawBody);
+    expect(res.status).toBe(413);
+    expect(res.body).toEqual({ received: false, error: "Request body is larger than 100 bytes" });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  test("expressHandler stops keeping a body without Content-Length once it is over the limit", async () => {
+    const { webhooks, handler } = webhooksWith();
+    const req = new EventEmitter() as EventEmitter & { headers: Record<string, string> };
+    req.headers = { "stripe-signature": "t=1,v1=x" };
+    const res = { statusCode: 0, body: undefined as unknown, status(code: number) { this.statusCode = code; return this; }, json(body: unknown) { this.body = body; } };
+    const next = vi.fn();
+
+    const done = expressHandler(webhooks, { maxBodyBytes: 1000 })(req as never, res, next);
+    for (let i = 0; i < 20; i += 1) req.emit("data", Buffer.alloc(100)); // 2000 bytes, no Content-Length
+    req.emit("end");
+    await done;
+
+    expect(res.statusCode).toBe(413);
+    expect(next).not.toHaveBeenCalled();
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  test("the default limit is 1 MiB, and invalid limits are refused", async () => {
+    const { webhooks } = webhooksWith();
+    const app = express();
+    app.post("/webhooks/stripe", expressHandler(webhooks));
+    const res = await request(app).post("/webhooks/stripe").set("stripe-signature", "t=1,v1=x").send("x".repeat(1024 * 1024 + 1));
+    expect(res.status).toBe(413);
+
+    for (const maxBodyBytes of [0, -1, 1.5, Number.NaN]) {
+      expect(() => expressHandler(webhooks, { maxBodyBytes })).toThrow(/maxBodyBytes/);
+      expect(() => fetchHandler(webhooks, { maxBodyBytes })).toThrow(/maxBodyBytes/);
+    }
   });
 });

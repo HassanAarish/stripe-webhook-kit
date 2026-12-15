@@ -4,6 +4,8 @@ interface Entry {
   status: "processing" | "done";
   /** Lease end for "processing", expiry for "done". */
   until: number;
+  /** The attempt that holds a "processing" claim. */
+  token?: string;
 }
 
 export interface MemoryStoreOptions {
@@ -27,11 +29,11 @@ export class MemoryStore implements IdempotencyStore {
     this.#now = options.now ?? Date.now;
   }
 
-  async claim(eventId: string, leaseMs: number): Promise<ClaimResult> {
+  async claim(eventId: string, leaseMs: number, token?: string): Promise<ClaimResult> {
     const now = this.#now();
     const entry = this.#entries.get(eventId);
     if (entry && entry.until > now) return entry.status;
-    this.#entries.set(eventId, { status: "processing", until: now + leaseMs });
+    this.#entries.set(eventId, { status: "processing", until: now + leaseMs, token });
     return "claimed";
   }
 
@@ -40,13 +42,24 @@ export class MemoryStore implements IdempotencyStore {
     this.#sweep();
   }
 
-  async release(eventId: string): Promise<void> {
-    if (this.#entries.get(eventId)?.status === "processing") this.#entries.delete(eventId);
+  async release(eventId: string, token?: string): Promise<void> {
+    if (this.#owns(this.#entries.get(eventId), token)) this.#entries.delete(eventId);
+  }
+
+  async renew(eventId: string, leaseMs: number, token: string): Promise<boolean> {
+    const entry = this.#entries.get(eventId);
+    if (!this.#owns(entry, token)) return false;
+    entry!.until = this.#now() + leaseMs;
+    return true;
   }
 
   /** Number of remembered events (for tests and monitoring). */
   get size(): number {
     return this.#entries.size;
+  }
+
+  #owns(entry: Entry | undefined, token: string | undefined): boolean {
+    return entry?.status === "processing" && (token === undefined || entry.token === token);
   }
 
   #sweep(): void {

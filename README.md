@@ -39,7 +39,8 @@ A Stripe webhook endpoint looks simple, but most implementations get at least on
 | **Duplicate deliveries** | Stripe can deliver the same event more than once, so the order is fulfilled twice and the email sent twice. | Records each processed event ID and acknowledges duplicates without running your handlers again. |
 | **Simultaneous deliveries** | Two copies arrive at the same moment, both pass a "seen it?" check and both run. | Claims events atomically (unique `_id` in MongoDB, `SET NX` in Redis). Exactly one request processes the event. |
 | **Failures that are never retried** | The handler fails, but the endpoint already returned 200 (or recorded the event as done), so Stripe never retries. | A failed handler releases the event and returns 500, so Stripe's automatic retry processes it. |
-| **A crash mid-processing** | The server dies after claiming the event, and the event is stuck forever. | Claims expire after a lease (5 minutes by default), and a later delivery takes over. |
+| **A crash mid-processing** | The server dies after claiming the event, and the event is stuck forever. | Claims expire after a lease (5 minutes by default), and a later delivery takes over. While handlers run, the claim is renewed, so a slow handler is never run a second time in parallel. |
+| **Huge request bodies** | The endpoint reads whatever is sent into memory before checking the signature. | Refuses bodies over 1 MiB (configurable) with a 413, before keeping them in memory. |
 | **Untyped events** | `event.data.object` is `any`, and typos in event names go unnoticed. | `on("invoice.paid", …)` gives you `Stripe.InvoicePaidEvent`; unknown event names don't compile. |
 
 ## Install
@@ -168,24 +169,30 @@ Processed events expire after 3 days by default, which is how long Stripe keeps 
 
 ### Your own store
 
-Implement three methods to use any database:
+Implement three methods (and optionally a fourth) to use any database. Each delivery attempt passes its own random `token`: store it with the claim, so one attempt can never release or renew a claim another attempt has taken over.
 
 ```ts
 import type { IdempotencyStore, ClaimResult } from "stripe-webhook-kit";
 
 class PostgresStore implements IdempotencyStore {
-  async claim(eventId: string, leaseMs: number): Promise<ClaimResult> {
-    // Atomically: insert as "processing" (→ "claimed"), or take over an expired
-    // "processing" row (→ "claimed"), else report "processing" or "done".
+  async claim(eventId: string, leaseMs: number, token?: string): Promise<ClaimResult> {
+    // Atomically: insert as "processing" with this token (→ "claimed"), or take over an
+    // expired "processing" row and set the token (→ "claimed"), else report "processing" or "done".
   }
-  async complete(eventId: string): Promise<void> {
-    // Mark as "done".
+  async complete(eventId: string, token?: string): Promise<void> {
+    // Mark as "done" (whoever holds the claim: the handlers already ran).
   }
-  async release(eventId: string): Promise<void> {
-    // Delete the row only if it's still "processing".
+  async release(eventId: string, token?: string): Promise<void> {
+    // Delete the row only if it's still "processing" AND still has this token.
+  }
+  // Optional, recommended: lets slow handlers keep their claim.
+  async renew(eventId: string, leaseMs: number, token: string): Promise<boolean> {
+    // If the row is "processing" with this token, move its lease to now + leaseMs and return true.
   }
 }
 ```
+
+Stores written for 0.1.x keep working: they just ignore the token, and without `renew` a handler slower than `leaseMs` can still be started a second time by a retry.
 
 ## How it responds to Stripe
 
@@ -197,6 +204,9 @@ class PostgresStore implements IdempotencyStore {
 | Same event being processed by another request | `409` | `{ received: false, error: "Event is already being processed" }`. Stripe retries later. |
 | A handler threw | `500` | `{ received: false, error: "Handler failed" }`. The event is released and `onError` is called. Stripe retries. |
 | Missing or invalid signature | `400` | `{ received: false, error: … }` |
+| Body over `maxBodyBytes` (adapters only) | `413` | `{ received: false, error: "Request body is larger than … bytes" }` |
+
+If your handlers succeed but recording the event in the store fails, the response is still `200` (and the failure is logged through `logger.error`): answering with an error would make Stripe deliver the event again and run your handlers twice.
 
 Stripe treats any 2xx as delivered and retries anything else, with backoff, for up to 3 days.
 
@@ -209,7 +219,7 @@ Stripe treats any 2xx as delivered and retries anything else, with backoff, for 
 | `stripe` | `Stripe` | **required** | Your Stripe client, used to verify signatures. |
 | `secret` | `string \| string[]` | **required** | The endpoint's signing secret (`whsec_…`). Pass several during [secret rotation](https://docs.stripe.com/webhooks#roll-endpoint-secrets): any of them is accepted. |
 | `store` | `IdempotencyStore` | `MemoryStore` | Where processed events are recorded. |
-| `leaseMs` | `number` | `300000` (5 min) | How long a claim lasts before another request may take over. Keep it longer than your slowest handler. |
+| `leaseMs` | `number` | `300000` (5 min) | How long a claim lasts before another request may take over. While handlers run, the claim is renewed every `leaseMs / 3`, so this only matters when a process dies mid-event. |
 | `toleranceSeconds` | `number` | `300` | Maximum age of a signed payload (replay protection). |
 | `onError` | `(error, event) => void` | – | Called when a handler throws. |
 | `onUnhandled` | `(event) => void` | – | Called for events without a handler. |
@@ -231,8 +241,10 @@ Processes one delivery and returns `{ status, body }`. The adapters below use it
 
 ### Adapters
 
-- **`expressHandler(webhooks)`**: Express (and compatible) middleware.
-- **`fetchHandler(webhooks)`**: `(request: Request) => Promise<Response>`.
+- **`expressHandler(webhooks, options?)`**: Express (and compatible) middleware.
+- **`fetchHandler(webhooks, options?)`**: `(request: Request) => Promise<Response>`.
+
+Both accept `{ maxBodyBytes }`: the largest body accepted, in bytes (default `1048576`, 1 MiB). Larger requests get a `413` without being kept in memory. Stripe events are far smaller than that.
 
 ### Types
 

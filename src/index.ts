@@ -1,6 +1,7 @@
 export { StripeWebhooks } from "./webhooks.js";
 export { expressHandler, BODY_ALREADY_PARSED } from "./express.js";
 export { fetchHandler } from "./fetch.js";
+export type { HandlerOptions } from "./body.js";
 export { MemoryStore } from "./stores/memory.js";
 export type { MemoryStoreOptions } from "./stores/memory.js";
 export { MongoStore } from "./stores/mongo.js";

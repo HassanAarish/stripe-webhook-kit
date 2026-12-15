@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A handler slower than `leaseMs` could run twice: Stripe's retry took over the expired claim while the first attempt was still running. Claims are now renewed every `leaseMs / 3` while handlers run.
+- A failed attempt could delete the claim of another attempt that had taken over the event. Each attempt now has its own token, and `release` only removes the claim it owns (atomically in MongoDB, and in Redis through a Lua script when the client has `eval`).
+- When the handlers succeeded but recording the event in the store failed, the response was a 500, so Stripe delivered the event again and the handlers ran twice. The response is now 200 and the failure is logged.
+- `expressHandler` and `fetchHandler` read the whole request body into memory, whatever its size, before checking the signature. Bodies over 1 MiB now get a 413.
+
+### Added
+
+- `maxBodyBytes` option for `expressHandler(webhooks, options)` and `fetchHandler(webhooks, options)`, and the `HandlerOptions` type.
+- `IdempotencyStore` methods receive the attempt's `token`, and stores can implement an optional `renew(eventId, leaseMs, token)`. Existing custom stores keep working unchanged.
+- `RedisClientLike` has an optional `eval`; the `redis` client and `fromIoredis()` provide it.
+
 ## [0.1.1] - 2026-12-11
 
 ### Fixed
