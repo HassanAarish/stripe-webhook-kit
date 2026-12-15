@@ -38,6 +38,48 @@ describe("signature verification", () => {
     expect(() => new StripeWebhooks({ stripe, secret: "" })).toThrow(/secret/);
     expect(() => new StripeWebhooks({ stripe: undefined as unknown as Stripe, secret: SECRET })).toThrow(/stripe/);
   });
+
+  test("refuses a toleranceSeconds that would turn off replay protection", () => {
+    for (const toleranceSeconds of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => make({ toleranceSeconds })).toThrow(/toleranceSeconds/);
+    }
+    expect(() => make({ toleranceSeconds: 0.5 })).not.toThrow();
+  });
+
+  test("refuses a leaseMs that isn't a positive whole number", () => {
+    for (const leaseMs of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => make({ leaseMs })).toThrow(/leaseMs/);
+    }
+    expect(() => make({ leaseMs: 1 })).not.toThrow();
+  });
+
+  test("errors other than a bad signature are thrown, not reported as an invalid signature", async () => {
+    const noCrypto = new Error("SubtleCrypto is not available");
+    const brokenStripe = {
+      webhooks: {
+        constructEventAsync: async () => {
+          throw noCrypto;
+        },
+      },
+    } as unknown as Stripe;
+    const { rawBody, signature } = signedEvent();
+    await expect(make({ stripe: brokenStripe }).handle({ rawBody, signature })).rejects.toBe(noCrypto);
+  });
+
+  test("recognises a signature error by its type, from any copy of stripe", async () => {
+    const tries: string[] = [];
+    const otherCopy = {
+      webhooks: {
+        constructEventAsync: async (_payload: unknown, _header: unknown, secret: string) => {
+          tries.push(secret);
+          throw Object.assign(new Error("No signatures found"), { type: "StripeSignatureVerificationError" });
+        },
+      },
+    } as unknown as Stripe;
+    const result = await make({ stripe: otherCopy, secret: [SECRET, OTHER_SECRET] }).handle(signedEvent());
+    expect(result).toEqual({ status: 400, body: { received: false, error: "Invalid signature" } });
+    expect(tries).toEqual([SECRET, OTHER_SECRET]);
+  });
 });
 
 describe("dispatching", () => {

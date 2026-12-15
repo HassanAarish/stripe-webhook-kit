@@ -147,11 +147,20 @@ const store = new MongoStore(db.collection("stripe_events"));            // offi
 const store = new MongoStore(mongoose.connection.collection("stripe_events")); // Mongoose
 ```
 
-One document per event, with the event ID as `_id`, so claims are atomic. To delete old records automatically, add a TTL index once:
+One document per event, with the event ID as `_id`, so claims are atomic. To delete old records automatically, add two TTL indexes once:
 
 ```ts
+// Processed events, 30 days after processing.
 await db.collection("stripe_events").createIndex({ processedAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 });
+// Claims that were never completed or released (the process died and no retry succeeded),
+// 1 day after their lease ran out.
+await db.collection("stripe_events").createIndex(
+  { leaseUntil: 1 },
+  { expireAfterSeconds: 60 * 60 * 24, partialFilterExpression: { status: "processing" } },
+);
 ```
+
+Only processed events have `processedAt`, so the first index never removes a claim. A claim in use is renewed while its handlers run, so its `leaseUntil` stays in the future and the second index doesn't remove it either.
 
 ### Redis
 
@@ -165,7 +174,7 @@ const store = new RedisStore(fromIoredis(ioredis));     // ioredis
 new RedisStore(redisClient, { prefix: "myapp:stripe:", doneTtlMs: 3 * 24 * 60 * 60 * 1000 });
 ```
 
-Processed events expire after 3 days by default, which is how long Stripe keeps retrying.
+Processed events expire after 3 days by default, which is how long Stripe keeps retrying. `doneTtlMs` must be a positive whole number of milliseconds (the same goes for `MemoryStore`'s `doneTtlMs`).
 
 ### Your own store
 
@@ -205,6 +214,9 @@ Stores written for 0.1.x keep working: they just ignore the token, and without `
 | A handler threw | `500` | `{ received: false, error: "Handler failed" }`. The event is released and `onError` is called. Stripe retries. |
 | Missing or invalid signature | `400` | `{ received: false, error: … }` |
 | Body over `maxBodyBytes` (adapters only) | `413` | `{ received: false, error: "Request body is larger than … bytes" }` |
+| Unexpected error, for example the store is down (`fetchHandler`) | `500` | `{ received: false, error: "Internal error" }`. The error goes to the adapter's `onError`. Stripe retries. |
+
+Unexpected errors are thrown by `webhooks.handle()`: `expressHandler` passes them to `next(error)`, and `fetchHandler` answers with the `500` above. That includes errors while checking the signature that aren't a signature mismatch, such as Web Crypto missing on an edge runtime: they are not reported as "invalid signature".
 
 If your handlers succeed but recording the event in the store fails, the response is still `200` (and the failure is logged through `logger.error`): answering with an error would make Stripe deliver the event again and run your handlers twice.
 
@@ -219,8 +231,8 @@ Stripe treats any 2xx as delivered and retries anything else, with backoff, for 
 | `stripe` | `Stripe` | **required** | Your Stripe client, used to verify signatures. |
 | `secret` | `string \| string[]` | **required** | The endpoint's signing secret (`whsec_…`). Pass several during [secret rotation](https://docs.stripe.com/webhooks#roll-endpoint-secrets): any of them is accepted. |
 | `store` | `IdempotencyStore` | `MemoryStore` | Where processed events are recorded. |
-| `leaseMs` | `number` | `300000` (5 min) | How long a claim lasts before another request may take over. While handlers run, the claim is renewed every `leaseMs / 3`, so this only matters when a process dies mid-event. |
-| `toleranceSeconds` | `number` | `300` | Maximum age of a signed payload (replay protection). |
+| `leaseMs` | `number` | `300000` (5 min) | How long a claim lasts before another request may take over. While handlers run, the claim is renewed every `leaseMs / 3`, so this only matters when a process dies mid-event. Must be a positive whole number. |
+| `toleranceSeconds` | `number` | `300` | Maximum age of a signed payload (replay protection). Must be greater than 0: Stripe treats 0 as "no limit", so it is refused. |
 | `onError` | `(error, event) => void` | – | Called when a handler throws. |
 | `onUnhandled` | `(event) => void` | – | Called for events without a handler. |
 | `logger` | `{ info?, warn?, error? }` | silent | For example `console` or a pino logger. |
@@ -245,6 +257,14 @@ Processes one delivery and returns `{ status, body }`. The adapters below use it
 - **`fetchHandler(webhooks, options?)`**: `(request: Request) => Promise<Response>`.
 
 Both accept `{ maxBodyBytes }`: the largest body accepted, in bytes (default `1048576`, 1 MiB). Larger requests get a `413` without being kept in memory. Stripe events are far smaller than that.
+
+`fetchHandler` also accepts `{ onError }`: called with the error when processing a request fails unexpectedly (for example, the store is down), before it answers `500`. Use it to log the error:
+
+```ts
+export const POST = fetchHandler(webhooks, { onError: (error) => console.error(error) });
+```
+
+`expressHandler` passes such errors to `next(error)`, so Express's error handling applies.
 
 ### Types
 

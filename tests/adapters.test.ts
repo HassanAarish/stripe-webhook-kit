@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, test, vi } from "vitest";
 import express from "express";
 import request from "supertest";
-import { BODY_ALREADY_PARSED, StripeWebhooks, expressHandler, fetchHandler } from "../src/index.js";
+import { BODY_ALREADY_PARSED, MemoryStore, StripeWebhooks, expressHandler, fetchHandler } from "../src/index.js";
 import { SECRET, signedEvent, stripe } from "./helpers.js";
 
 const webhooksWith = (handler = vi.fn()) => ({
@@ -49,6 +49,23 @@ describe("expressHandler", () => {
     const res = await request(app).post("/webhooks/stripe").set("content-type", "application/json").set("stripe-signature", signature).send(rawBody);
     expect(res.status).toBe(500);
     expect(res.body.message).toBe(BODY_ALREADY_PARSED);
+  });
+
+  test("passes errors from processing (e.g. the store is down) to next()", async () => {
+    const store = new MemoryStore();
+    store.claim = async () => {
+      throw new Error("store down");
+    };
+    const webhooks = new StripeWebhooks({ stripe, secret: SECRET, store });
+    const app = express();
+    app.post("/webhooks/stripe", expressHandler(webhooks));
+    app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      res.status(503).json({ message: error.message });
+    });
+    const { rawBody, signature } = signedEvent();
+    const res = await request(app).post("/webhooks/stripe").set("stripe-signature", signature).send(rawBody);
+    expect(res.status).toBe(503);
+    expect(res.body.message).toBe("store down");
   });
 
   test("returns 400 for a bad signature", async () => {
@@ -115,6 +132,32 @@ describe("fetchHandler", () => {
     expect(response.status).toBe(413);
     expect(sent).toBeLessThan(30);
     expect(handler).not.toHaveBeenCalled();
+  });
+
+  test("returns a 500 without details when processing fails, and passes the error to onError", async () => {
+    const storeDown = new Error("connection refused 10.0.0.5:6379");
+    const store = new MemoryStore();
+    store.claim = async () => {
+      throw storeDown;
+    };
+    const webhooks = new StripeWebhooks({ stripe, secret: SECRET, store });
+    const onError = vi.fn();
+    const { rawBody, signature } = signedEvent();
+    const send = (options?: Parameters<typeof fetchHandler>[1]) =>
+      fetchHandler(webhooks, options)(
+        new Request("https://example.com/hook", { method: "POST", headers: { "stripe-signature": signature }, body: rawBody }),
+      );
+
+    const response = await send({ onError });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ received: false, error: "Internal error" });
+    expect(onError).toHaveBeenCalledWith(storeDown);
+
+    expect((await send()).status).toBe(500); // without onError
+    const failingOnError = () => {
+      throw new Error("logger broken");
+    };
+    expect((await send({ onError: failingOnError })).status).toBe(500);
   });
 
   test("accepts a body exactly at the limit", async () => {

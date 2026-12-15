@@ -1,4 +1,5 @@
 import type { ClaimResult, IdempotencyStore } from "../types.js";
+import { doneTtlMsOf } from "./options.js";
 
 interface Entry {
   status: "processing" | "done";
@@ -25,7 +26,7 @@ export class MemoryStore implements IdempotencyStore {
   readonly #now: () => number;
 
   constructor(options: MemoryStoreOptions = {}) {
-    this.#doneTtlMs = options.doneTtlMs ?? 3 * 24 * 60 * 60 * 1000;
+    this.#doneTtlMs = doneTtlMsOf(options.doneTtlMs);
     this.#now = options.now ?? Date.now;
   }
 

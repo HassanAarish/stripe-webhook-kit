@@ -1,4 +1,5 @@
 import type { ClaimResult, IdempotencyStore } from "../types.js";
+import { doneTtlMsOf } from "./options.js";
 
 /**
  * The parts of a Redis client this store uses, in the shape of the official `redis`
@@ -74,8 +75,11 @@ export class RedisStore implements IdempotencyStore {
   constructor(client: RedisClientLike, options: RedisStoreOptions = {}) {
     if (!client) throw new TypeError("stripe-webhook-kit: RedisStore needs a Redis client.");
     this.#client = client;
-    this.#prefix = options.prefix ?? "stripe-webhook-kit:";
-    this.#doneTtlMs = options.doneTtlMs ?? 3 * 24 * 60 * 60 * 1000;
+    const prefix = options.prefix ?? "stripe-webhook-kit:";
+    if (typeof prefix !== "string") throw new TypeError("stripe-webhook-kit: RedisStore `prefix` must be a string.");
+    this.#prefix = prefix;
+    // Redis refuses a PX of 0, a negative or a fractional number, which would fail every webhook.
+    this.#doneTtlMs = doneTtlMsOf(options.doneTtlMs);
   }
 
   async claim(eventId: string, leaseMs: number, token?: string): Promise<ClaimResult> {

@@ -33,6 +33,8 @@ const respond = (result: WebhookResult): Response =>
     headers: { "content-type": "application/json" },
   });
 
+const INTERNAL_ERROR: WebhookResult = { status: 500, body: { received: false, error: "Internal error" } };
+
 /**
  * Handler for frameworks built on the standard Request/Response API:
  * Next.js route handlers, Hono, Bun, Deno, Cloudflare Workers, Remix…
@@ -42,14 +44,26 @@ const respond = (result: WebhookResult): Response =>
  * export const POST = fetchHandler(webhooks);
  * ```
  *
- * Bodies over `maxBodyBytes` (default 1 MiB) are refused with a 413.
+ * Bodies over `maxBodyBytes` (default 1 MiB) are refused with a 413. Unexpected errors (for
+ * example, the store is down) give a 500 and are passed to `onError`.
  */
 export function fetchHandler(webhooks: StripeWebhooks, options?: HandlerOptions): (request: Request) => Promise<Response> {
   const max = maxBodyBytesOf(options);
   return async (request) => {
-    if (declaredTooLarge(request.headers.get("content-length"), max)) return respond(tooLarge(max));
-    const rawBody = await readLimited(request, max);
-    if (rawBody === null) return respond(tooLarge(max));
-    return respond(await webhooks.handle({ rawBody, signature: request.headers.get("stripe-signature") }));
+    try {
+      if (declaredTooLarge(request.headers.get("content-length"), max)) return respond(tooLarge(max));
+      const rawBody = await readLimited(request, max);
+      if (rawBody === null) return respond(tooLarge(max));
+      return respond(await webhooks.handle({ rawBody, signature: request.headers.get("stripe-signature") }));
+    } catch (error) {
+      // For example, the store is down. Answer 500 so Stripe retries, without showing the
+      // error's message to the caller, and hand the error to `onError` to log it.
+      try {
+        await options?.onError?.(error);
+      } catch {
+        // A failing onError must not change the response.
+      }
+      return respond(INTERNAL_ERROR);
+    }
   };
 }
